@@ -553,6 +553,7 @@ with open(os.path.join(code_dir, "requirements.txt"), "w") as f:
         "peft>=0.10.0,<0.15.0\n"
         "accelerate>=0.29.0,<0.35.0\n"
         "bitsandbytes>=0.43.0,<0.44.0\n"
+        "hf-transfer>=0.1.4\n"
     )
 print("  Wrote serving requirements.txt")
 print("\n  Done.")
