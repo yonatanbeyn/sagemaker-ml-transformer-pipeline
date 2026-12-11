@@ -49,6 +49,6 @@ jobs:
             --log-group-name "$LOG_GROUP" \
             --log-stream-name "$STREAM" \
             --limit 300 \
-            --start-from-head false \
+            --no-start-from-head \
             --query 'events[*].message' \
             --output text 2>&1
