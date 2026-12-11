@@ -489,8 +489,7 @@ jobs:
               "InstanceType": "${ENDPOINT_INSTANCE}",
               "InitialVariantWeight": 1,
               "ModelDataDownloadTimeoutInSeconds": 1800,
-              "ContainerStartupHealthCheckTimeoutInSeconds": 2700,
-              "InvocationTimeoutSeconds": 300
+              "ContainerStartupHealthCheckTimeoutInSeconds": 2700
             }]
           }
           JSON
