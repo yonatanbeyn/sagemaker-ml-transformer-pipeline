@@ -489,7 +489,8 @@ jobs:
               "InstanceType": "${ENDPOINT_INSTANCE}",
               "InitialVariantWeight": 1,
               "ModelDataDownloadTimeoutInSeconds": 1800,
-              "ContainerStartupHealthCheckTimeoutInSeconds": 2700
+              "ContainerStartupHealthCheckTimeoutInSeconds": 2700,
+              "InvocationTimeoutSeconds": 300
             }]
           }
           JSON
@@ -544,16 +545,33 @@ jobs:
           set -euo pipefail
           ENDPOINT_NAME="${PROJECT_NAME}-endpoint"
 
-          # First inference on a fresh endpoint can take 60-120s while the model
-          # warms up in GPU memory. Set read timeout to 300s to avoid false failures.
-          aws sagemaker-runtime invoke-endpoint \
-            --endpoint-name "$ENDPOINT_NAME" \
-            --region "$AWS_REGION" \
-            --content-type "application/json" \
-            --cli-binary-format raw-in-base64-out \
-            --cli-read-timeout 300 \
-            --body '{"inputs":"What is the derivative of x^2 sin(x)?","parameters":{"max_new_tokens":200,"temperature":0.1}}' \
-            /tmp/smoke.json
+          # Qwen2.5-7B downloads ~14GB at cold start. Even after InService the first
+          # worker may still be loading. Retry for up to 10 minutes; each attempt has
+          # a 300s client timeout (InvocationTimeoutSeconds=300 on the endpoint config
+          # raises the platform-side limit from the default 60s to match).
+          BODY='{"inputs":"What is the derivative of x^2 sin(x)?","parameters":{"max_new_tokens":100,"temperature":0.1}}'
+          for attempt in 1 2 3 4 5; do
+            echo "Smoke test attempt $attempt/5..."
+            if aws sagemaker-runtime invoke-endpoint \
+              --endpoint-name "$ENDPOINT_NAME" \
+              --region "$AWS_REGION" \
+              --content-type "application/json" \
+              --cli-binary-format raw-in-base64-out \
+              --cli-read-timeout 300 \
+              --body "$BODY" \
+              /tmp/smoke.json 2>/tmp/smoke_err.txt; then
+              echo "Invocation succeeded."
+              break
+            fi
+            cat /tmp/smoke_err.txt
+            if [ $attempt -lt 5 ]; then
+              echo "Retrying in 120s..."
+              sleep 120
+            else
+              echo "::error::All 5 smoke test attempts failed."
+              exit 1
+            fi
+          done
 
           echo "Response:"
           cat /tmp/smoke.json
