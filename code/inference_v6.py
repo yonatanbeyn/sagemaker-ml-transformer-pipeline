@@ -54,6 +54,13 @@ def model_fn(model_dir):
         bnb_4bit_quant_type="nf4",
     )
 
+    # Load the tokenizer saved during training first. Training called
+    # model.resize_token_embeddings(len(tokenizer)) after adding ChatML
+    # special tokens, which shrank the base model's embedding from 152064
+    # to len(tokenizer) (151665). The LoRA adapter was saved from that
+    # resized model, so we must apply the same resize before loading it.
+    _tokenizer = AutoTokenizer.from_pretrained(adapter_path, trust_remote_code=True)
+
     # Load base model with 4-bit quantization, then apply LoRA adapter.
     # Using standard HF APIs — no unsloth dependency at inference time.
     _model = AutoModelForCausalLM.from_pretrained(
@@ -62,12 +69,16 @@ def model_fn(model_dir):
         device_map="auto",
         trust_remote_code=True,
     )
+
+    # Resize to match the tokenizer vocab used during training if they differ.
+    if len(_tokenizer) != _model.config.vocab_size:
+        print(f"[model_fn] Resizing embeddings: {_model.config.vocab_size} → {len(_tokenizer)}")
+        _model.resize_token_embeddings(len(_tokenizer))
+
     # Keep adapter active (no merge_and_unload) — dequantizing 7B params is slow
     # and memory-heavy; PEFT inference with active LoRA is fine for serving.
     _model = PeftModel.from_pretrained(_model, adapter_path)
     _model.eval()
-
-    _tokenizer = AutoTokenizer.from_pretrained(adapter_path, trust_remote_code=True)
 
     # Warmup: compile CUDA kernels on a dummy input so the first real request
     # is not penalised by JIT compilation (which can take 30-120s on 7B models).
