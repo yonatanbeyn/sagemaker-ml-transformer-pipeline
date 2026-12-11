@@ -1,0 +1,54 @@
+name: Fetch Endpoint CloudWatch Logs (debug)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  fetch-logs:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: us-east-1
+      STACK_NAME: tiny-transformer-stack
+      LOG_GROUP: /aws/sagemaker/Endpoints/tiny-transformer-v6-endpoint
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+
+      - name: Fetch endpoint logs
+        run: |
+          set -euo pipefail
+
+          echo "=== Log streams (most recent first) ==="
+          STREAMS=$(aws logs describe-log-streams \
+            --log-group-name "$LOG_GROUP" \
+            --order-by LastEventTime \
+            --descending \
+            --max-items 3 \
+            --query 'logStreams[*].logStreamName' \
+            --output text 2>&1 || echo "NONE")
+          echo "$STREAMS"
+
+          if [ "$STREAMS" = "NONE" ] || [ -z "$STREAMS" ]; then
+            echo "No log streams found."
+            exit 0
+          fi
+
+          STREAM=$(echo "$STREAMS" | awk '{print $1}')
+          echo ""
+          echo "=== Last 300 events from: $STREAM ==="
+          aws logs get-log-events \
+            --log-group-name "$LOG_GROUP" \
+            --log-stream-name "$STREAM" \
+            --limit 300 \
+            --start-from-head false \
+            --query 'events[*].message' \
+            --output text 2>&1
