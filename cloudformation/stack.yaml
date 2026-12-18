@@ -196,6 +196,7 @@ Resources:
                 Action:
                   - sagemaker:CreateTrainingJob
                   - sagemaker:DescribeTrainingJob
+                  - sagemaker:StopTrainingJob
                   - sagemaker:CreateModel
                   - sagemaker:CreateEndpointConfig
                   - sagemaker:CreateEndpoint

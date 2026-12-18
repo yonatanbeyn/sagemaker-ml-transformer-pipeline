@@ -1,8 +1,8 @@
 """
 inference_v6.py — SageMaker inference handler for the Qwen2.5-7B LoRA adapter.
 
-At cold start: loads the 4-bit base model, then merges the LoRA adapter stored
-in model_dir/lora_adapter/.  Subsequent requests use the merged model in memory.
+At cold start: loads the 4-bit base model and attaches the LoRA adapter stored
+in model_dir/lora_adapter/ (kept unmerged). Subsequent requests reuse it.
 
 Input  (JSON): {"inputs": "your question here", "parameters": {...}}
 Output (JSON): {"generated_text": "...", "input_tokens": N, "output_tokens": N}
@@ -29,14 +29,15 @@ def model_fn(model_dir):
     adapter_path = os.path.join(model_dir, "lora_adapter")
     meta_path = os.path.join(model_dir, "metadata.json")
 
-    seq_len = 2048
+    base_model = "Qwen/Qwen2.5-7B"
     if os.path.exists(meta_path):
         with open(meta_path) as f:
-            meta = json.load(f)
-        seq_len = meta.get("hyperparameters", {}).get("seq_len", seq_len)
-        base_model = meta.get("base_model", "Qwen/Qwen2.5-7B")
-    else:
-        base_model = "Qwen/Qwen2.5-7B"
+            base_model = json.load(f).get("base_model", base_model)
+    # Prefer the exact base the adapter was trained on (Unsloth may swap in its
+    # pre-quantized 4-bit copy of the same base model), so train and serve match.
+    with open(os.path.join(adapter_path, "adapter_config.json")) as f:
+        base_model = json.load(f).get("base_model_name_or_path") or base_model
+    print(f"[model_fn] base model: {base_model}")
 
     # Detect precision from hardware.
     use_cuda = torch.cuda.is_available()
@@ -54,27 +55,17 @@ def model_fn(model_dir):
         bnb_4bit_quant_type="nf4",
     )
 
-    # Load the tokenizer saved during training first. Training called
-    # model.resize_token_embeddings(len(tokenizer)) after adding ChatML
-    # special tokens, which shrank the base model's embedding from 152064
-    # to len(tokenizer) (151665). The LoRA adapter was saved from that
-    # resized model, so we must apply the same resize before loading it.
     _tokenizer = AutoTokenizer.from_pretrained(adapter_path, trust_remote_code=True)
 
     # Load base model with 4-bit quantization, then apply LoRA adapter.
     # Using standard HF APIs — no unsloth dependency at inference time.
+    # (If base_model is already pre-quantized, its own quant config wins.)
     _model = AutoModelForCausalLM.from_pretrained(
         base_model,
         quantization_config=bnb_config,
         device_map="auto",
         trust_remote_code=True,
     )
-
-    # Resize to match the tokenizer vocab used during training if they differ.
-    if len(_tokenizer) != _model.config.vocab_size:
-        print(f"[model_fn] Resizing embeddings: {_model.config.vocab_size} → {len(_tokenizer)}")
-        _model.resize_token_embeddings(len(_tokenizer))
-
     # Keep adapter active (no merge_and_unload) — dequantizing 7B params is slow
     # and memory-heavy; PEFT inference with active LoRA is fine for serving.
     _model = PeftModel.from_pretrained(_model, adapter_path)
@@ -89,15 +80,6 @@ def model_fn(model_dir):
         print("[WARMUP] CUDA kernels compiled.")
 
     return _model
-
-
-def ping_fn(model_dir):
-    # Return 503 until model_fn has finished. SageMaker polls /ping and only
-    # transitions to InService when it gets 200. This prevents the first real
-    # request from racing with the model download + load (which can take 20+ min).
-    if _model is None or _tokenizer is None:
-        return 503
-    return 200
 
 
 def input_fn(request_body, content_type="application/json"):
@@ -127,17 +109,22 @@ def predict_fn(data, model):
     inputs = _tokenizer(inputs_text, return_tensors="pt").to(model.device)
     input_len = inputs["input_ids"].shape[1]
 
+    # Every assistant turn in training ends with <|im_end|>, but the base model's
+    # default EOS is <|endoftext|> — stop on both or generation runs on into
+    # invented user/assistant turns until max_new_tokens.
+    im_end_id = _tokenizer.convert_tokens_to_ids("<|im_end|>")
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
             temperature=temperature if do_sample else 1.0,
             do_sample=do_sample,
+            eos_token_id=[im_end_id, _tokenizer.eos_token_id],
             pad_token_id=_tokenizer.eos_token_id,
         )
 
     generated_ids = outputs[0][input_len:]
-    generated_text = _tokenizer.decode(generated_ids, skip_special_tokens=False)
+    generated_text = _tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
 
     return {
         "generated_text": generated_text,

@@ -63,6 +63,11 @@ permissions:
   id-token: write
   contents: read
 
+# A newer push supersedes an older run instead of training twice in parallel.
+concurrency:
+  group: train-deploy-v6
+  cancel-in-progress: true
+
 # ── Environment ───────────────────────────────────────────────────────────────
 env:
   AWS_REGION:      us-east-1
@@ -340,6 +345,14 @@ jobs:
 
           echo "::error::Timed out after 360 minutes waiting for $JOB_NAME"
           exit 1
+
+      # Cancelling the GitHub run does not stop the SageMaker job by itself —
+      # without this the GPU instance keeps training (and billing) in the background.
+      - name: Stop SageMaker training job if run was cancelled
+        if: cancelled() && steps.training.outputs.job_name != ''
+        run: |
+          aws sagemaker stop-training-job \
+            --training-job-name "${{ steps.training.outputs.job_name }}" || true
 
       - name: Get model S3 URI and final metrics
         id: model_uri

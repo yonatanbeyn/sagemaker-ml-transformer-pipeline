@@ -223,10 +223,14 @@ model, tokenizer = FastLanguageModel.from_pretrained(
 # causing a size mismatch when the LoRA adapter is loaded at inference time against
 # a freshly downloaded base model.
 # <|im_start|>system\n...<|im_end|>\n<|im_start|>user\n...<|im_end|>\n...
+# The add_generation_prompt branch is required: inference must end the prompt
+# with the assistant header, since train_on_responses_only masks it from the loss
+# and the model never learns to emit it on its own.
 tokenizer.chat_template = (
     "{% for message in messages %}"
     "{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n'}}"
     "{% endfor %}"
+    "{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}"
 )
 
 total_base_params = sum(p.numel() for p in model.parameters())
