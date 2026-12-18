@@ -109,29 +109,33 @@ def predict_fn(data, model):
     inputs = _tokenizer(inputs_text, return_tensors="pt").to(model.device)
     input_len = inputs["input_ids"].shape[1]
 
-    # Every assistant turn in training ends with <|im_end|>, but the base model's
-    # default EOS is <|endoftext|> — stop on both or generation runs on into
-    # invented user/assistant turns until max_new_tokens.
-    im_end_id = _tokenizer.convert_tokens_to_ids("<|im_end|>")
+    # Training ends assistant turns with <|endoftext|> (the tokenizer's EOS);
+    # <|im_end|> is kept as a stop token for adapters trained on the older template.
+    stop_ids = [_tokenizer.eos_token_id, _tokenizer.convert_tokens_to_ids("<|im_end|>")]
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
             temperature=temperature if do_sample else 1.0,
             do_sample=do_sample,
-            eos_token_id=[im_end_id, _tokenizer.eos_token_id],
+            eos_token_id=stop_ids,
             pad_token_id=_tokenizer.eos_token_id,
         )
 
     generated_ids = outputs[0][input_len:]
-    generated_text = _tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
+    stopped = len(generated_ids) > 0 and int(generated_ids[-1]) in stop_ids
 
     return {
-        "generated_text": generated_text,
+        "generated_text": _tokenizer.decode(generated_ids, skip_special_tokens=True).strip(),
+        # raw_text keeps special tokens so the end-of-answer behaviour is visible.
+        "raw_text": _tokenizer.decode(generated_ids, skip_special_tokens=False),
+        "finish_reason": "stop" if stopped else "length",
         "input_tokens": input_len,
         "output_tokens": len(generated_ids),
     }
 
 
 def output_fn(prediction, accept="application/json"):
-    return json.dumps(prediction), "application/json"
+    # Return only the body: the HuggingFace inference toolkit serialises whatever
+    # comes back, so a (body, content_type) tuple arrived as a JSON list.
+    return json.dumps(prediction)

@@ -578,10 +578,9 @@ jobs:
           ENDPOINT_NAME="${PROJECT_NAME}-endpoint"
 
           # Qwen2.5-7B downloads ~14GB at cold start. Even after InService the first
-          # worker may still be loading. Retry for up to 10 minutes; each attempt has
-          # a 300s client timeout (InvocationTimeoutSeconds=300 on the endpoint config
-          # raises the platform-side limit from the default 60s to match).
-          BODY='{"inputs":"What is the derivative of x^2 sin(x)?","parameters":{"max_new_tokens":100,"temperature":0.1}}'
+          # worker may still be loading, and SageMaker cuts each invocation at 60s,
+          # so retry for up to ~10 minutes.
+          BODY='{"inputs":"A bakery sells cupcakes for $3 each and cookies for $1.50 each. Maria buys 4 cupcakes and 6 cookies, and pays with a $50 bill. How much change does she get?","parameters":{"max_new_tokens":300,"temperature":0.1}}'
           for attempt in 1 2 3 4 5; do
             echo "Smoke test attempt $attempt/5..."
             if aws sagemaker-runtime invoke-endpoint \
@@ -612,9 +611,15 @@ jobs:
           import json, sys
           r = json.load(open("/tmp/smoke.json"))
           text = r.get("generated_text", "")
-          print(f"\ninput_tokens={r.get('input_tokens')} output_tokens={r.get('output_tokens')}")
+          print(f"\ninput_tokens={r.get('input_tokens')} output_tokens={r.get('output_tokens')} "
+                f"finish_reason={r.get('finish_reason')}")
+          print(f"raw_text: {r.get('raw_text')!r}")
           if not text.strip():
               sys.exit("smoke test produced an empty completion")
+          if r.get("finish_reason") != "stop":
+              print("::warning::Model hit max_new_tokens instead of stopping on its own.")
+          if "29" not in text:
+              print("::warning::Expected answer $29 not found in the completion.")
           print("Smoke test passed.")
           PY
 

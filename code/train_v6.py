@@ -226,12 +226,30 @@ model, tokenizer = FastLanguageModel.from_pretrained(
 # The add_generation_prompt branch is required: inference must end the prompt
 # with the assistant header, since train_on_responses_only masks it from the loss
 # and the model never learns to emit it on its own.
+#
+# Assistant turns end with <|endoftext|>, not <|im_end|>. In the BASE model the
+# ChatML tokens are untrained: <|im_end|>'s lm_head row is ~0, so its logit can
+# never win and LoRA (which leaves lm_head frozen) cannot fix that — the model ran
+# past the answer emitting junk tokens. <|endoftext|> ends every pretraining
+# document, so the base model already predicts it fluently.
+END_OF_TURN = "<|endoftext|>"
 tokenizer.chat_template = (
     "{% for message in messages %}"
-    "{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n'}}"
+    "{{'<|im_start|>' + message['role'] + '\\n' + message['content']}}"
+    "{% if message['role'] == 'assistant' %}{{'" + END_OF_TURN + "'}}"
+    "{% else %}{{'<|im_end|>\\n'}}{% endif %}"
     "{% endfor %}"
     "{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}"
 )
+END_OF_TURN_ID = tokenizer.convert_tokens_to_ids(END_OF_TURN)
+
+# Qwen's pad token defaults to <|endoftext|>. Padding positions are dropped from
+# the loss by token id, which would silently drop our end-of-turn token as well.
+# <|vision_pad|> is an existing, otherwise unused Qwen2.5 special token, so no
+# embedding resize is needed.
+if tokenizer.pad_token_id is None or tokenizer.pad_token_id == END_OF_TURN_ID:
+    tokenizer.pad_token = "<|vision_pad|>"
+print(f"  end-of-turn={END_OF_TURN} ({END_OF_TURN_ID})  pad={tokenizer.pad_token} ({tokenizer.pad_token_id})")
 
 total_base_params = sum(p.numel() for p in model.parameters())
 print(f"  Base model loaded. Parameters: {total_base_params / 1e9:.2f}B")
@@ -441,6 +459,22 @@ trainer = train_on_responses_only(
     response_part="<|im_start|>assistant\n",
 )
 
+# Fail fast (minutes in, not after a 2h train + deploy) if the end-of-turn token
+# is not actually inside the loss — otherwise the model can never learn to stop.
+if "labels" in trainer.train_dataset.column_names:
+    ends = []
+    for ex in trainer.train_dataset.select(range(min(5, len(trainer.train_dataset)))):
+        trained = [t for t in ex["labels"] if t != -100]
+        ends.append(bool(trained) and trained[-1] == END_OF_TURN_ID)
+    sample = [t for t in trainer.train_dataset[0]["labels"] if t != -100]
+    print(f"  Trained tokens (example 0, tail): {tokenizer.decode(sample[-30:])!r}")
+    if not any(ends):
+        sys.exit(f"[CHECK] {END_OF_TURN} is not the last trained token in any of the "
+                 f"first examples — the model would never learn to stop. Aborting.")
+    print(f"  [CHECK] {sum(ends)}/{len(ends)} examples end their loss on {END_OF_TURN}.")
+else:
+    print("  [CHECK] WARNING: no 'labels' column to verify end-of-turn masking.")
+
 start_time = time.time()
 train_result = trainer.train()
 train_seconds = time.time() - start_time
@@ -544,11 +578,14 @@ for fname in ["inference_v6.py"]:
         print(f"  Bundled {fname} → code/{fname}")
 
 with open(os.path.join(code_dir, "requirements.txt"), "w") as f:
-    # The HuggingFace inference DLC pre-installs torch, transformers, and
-    # accelerate — only the packages it doesn't ship need to be listed here.
+    # Serve with the exact transformers/peft that wrote the tokenizer and adapter
+    # files: a newer writer + older reader broke loading before ('list' object has
+    # no attribute 'keys'). torch is left to the HF inference DLC.
     # bitsandbytes 0.44+ is required for CUDA 12.4 (the DLC's toolkit version).
+    import importlib.metadata as _md
     f.write(
-        "peft>=0.14.0\n"
+        f"transformers=={_md.version('transformers')}\n"
+        f"peft=={_md.version('peft')}\n"
         "bitsandbytes>=0.44.0\n"
         "hf-transfer>=0.1.4\n"
     )
