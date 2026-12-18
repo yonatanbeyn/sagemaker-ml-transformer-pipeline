@@ -28,27 +28,22 @@ jobs:
           set -euo pipefail
 
           echo "=== Log streams (most recent first) ==="
-          STREAMS=$(aws logs describe-log-streams \
-            --log-group-name "$LOG_GROUP" \
-            --order-by LastEventTime \
-            --descending \
-            --max-items 3 \
-            --query 'logStreams[*].logStreamName' \
-            --output text 2>&1 || echo "NONE")
-          echo "$STREAMS"
+          aws logs describe-log-streams --log-group-name "$LOG_GROUP" \
+            --order-by LastEventTime --descending --limit 3 \
+            --query 'logStreams[*].[logStreamName, lastEventTimestamp]' --output text
 
-          if [ "$STREAMS" = "NONE" ] || [ -z "$STREAMS" ]; then
+          STREAM=$(aws logs describe-log-streams --log-group-name "$LOG_GROUP" \
+            --order-by LastEventTime --descending --limit 1 \
+            --query 'logStreams[0].logStreamName' --output text)
+          if [ -z "$STREAM" ] || [ "$STREAM" = "None" ]; then
             echo "No log streams found."
             exit 0
           fi
 
-          STREAM=$(echo "$STREAMS" | awk '{print $1}')
+          # /ping health checks dominate the stream; drop them to surface real events.
           echo ""
-          echo "=== Last 300 events from: $STREAM ==="
-          aws logs get-log-events \
-            --log-group-name "$LOG_GROUP" \
-            --log-stream-name "$STREAM" \
-            --limit 300 \
-            --no-start-from-head \
-            --query 'events[*].message' \
-            --output text 2>&1
+          echo "=== Events from $STREAM (health checks filtered out) ==="
+          aws logs get-log-events --log-group-name "$LOG_GROUP" \
+            --log-stream-name "$STREAM" --start-from-head --limit 10000 --output json \
+            | jq -r '.events[].message' \
+            | grep -v -e '/ping' -e 'Requests2XX' | tail -250
