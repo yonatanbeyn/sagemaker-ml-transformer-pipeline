@@ -201,6 +201,7 @@ Resources:
                   - sagemaker:CreateEndpointConfig
                   - sagemaker:CreateEndpoint
                   - sagemaker:UpdateEndpoint
+                  - sagemaker:DeleteEndpoint
                   - sagemaker:DescribeEndpoint
                   - sagemaker:ListEndpoints
                   - sagemaker:InvokeEndpoint

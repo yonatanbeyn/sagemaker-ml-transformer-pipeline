@@ -85,7 +85,10 @@ env:
   # pre-installed, so requirements.txt only needs peft, bitsandbytes, hf-transfer.
   # Uses CUDA 12.4 / PyTorch 2.6; no torch pin needed (DLC version is locked).
   INFERENCE_IMAGE: 763104351884.dkr.ecr.us-east-1.amazonaws.com/huggingface-pytorch-inference:2.6.0-transformers5.5.3-gpu-py312-cu124-ubuntu22.04
-  ENDPOINT_INSTANCE: ml.g5.xlarge
+  # Tried in order when AWS has no capacity for the previous one. All have a
+  # 24GB GPU with bf16: g5 = A10G, g6 = L4. g5.2xlarge is the same GPU as
+  # g5.xlarge with more CPU/RAM (pricier), drawn from a separate capacity pool.
+  ENDPOINT_INSTANCES: "ml.g5.xlarge ml.g6.xlarge ml.g5.2xlarge"
 
 jobs:
 
@@ -460,13 +463,18 @@ jobs:
             --output text)
           echo "role_arn=$ROLE_ARN" >> $GITHUB_OUTPUT
 
-      - name: Create or update the v6 endpoint
+      # Tries each of ENDPOINT_INSTANCES in turn, moving on only when AWS reports
+      # a capacity shortage. A failed *create* leaves a dead endpoint that cannot
+      # be updated, so it is deleted first; a failed *update* rolls back to the
+      # previous config on its own. Cold start includes the ~14GB HF download.
+      - name: Deploy v6 endpoint (with instance-type fallback)
+        id: endpoint
+        timeout-minutes: 200
         run: |
           set -euo pipefail
           MODEL_URI="${{ needs.train.outputs.model_s3_uri }}"
           TIMESTAMP=$(date +%Y%m%d-%H%M%S)
           MODEL_NAME="${PROJECT_NAME}-model-${TIMESTAMP}"
-          CONFIG_NAME="${PROJECT_NAME}-config-${TIMESTAMP}"
           ENDPOINT_NAME="${PROJECT_NAME}-endpoint"
           ROLE_ARN="${{ steps.cfn.outputs.role_arn }}"
 
@@ -495,64 +503,73 @@ jobs:
           JSON
           aws sagemaker create-model --cli-input-json file:///tmp/model.json
 
-          cat > /tmp/config.json <<JSON
+          ep() {
+            aws sagemaker describe-endpoint --endpoint-name "$ENDPOINT_NAME" \
+              --query "$1" --output text 2>/dev/null || echo "NOT_FOUND"
+          }
+          delete_endpoint() {
+            echo "Deleting failed endpoint $ENDPOINT_NAME ..."
+            aws sagemaker delete-endpoint --endpoint-name "$ENDPOINT_NAME"
+            aws sagemaker wait endpoint-deleted --endpoint-name "$ENDPOINT_NAME"
+          }
+
+          if [ "$(ep EndpointStatus)" = "Failed" ]; then delete_endpoint; fi
+
+          for INSTANCE in $ENDPOINT_INSTANCES; do
+            CONFIG_NAME="${PROJECT_NAME}-config-${TIMESTAMP}-${INSTANCE//./-}"
+            cat > /tmp/config.json <<JSON
           {
             "EndpointConfigName": "${CONFIG_NAME}",
             "ProductionVariants": [{
               "VariantName": "AllTraffic",
               "ModelName": "${MODEL_NAME}",
               "InitialInstanceCount": 1,
-              "InstanceType": "${ENDPOINT_INSTANCE}",
+              "InstanceType": "${INSTANCE}",
               "InitialVariantWeight": 1,
               "ModelDataDownloadTimeoutInSeconds": 1800,
               "ContainerStartupHealthCheckTimeoutInSeconds": 2700
             }]
           }
           JSON
-          aws sagemaker create-endpoint-config --cli-input-json file:///tmp/config.json
+            aws sagemaker create-endpoint-config --cli-input-json file:///tmp/config.json
 
-          STATUS=$(aws sagemaker describe-endpoint --endpoint-name "$ENDPOINT_NAME" \
-            --query "EndpointStatus" --output text 2>/dev/null || echo "NOT_FOUND")
-
-          if [ "$STATUS" = "NOT_FOUND" ]; then
-            echo "Creating endpoint: $ENDPOINT_NAME"
-            aws sagemaker create-endpoint \
-              --endpoint-name "$ENDPOINT_NAME" \
-              --endpoint-config-name "$CONFIG_NAME"
-          else
-            echo "Updating endpoint: $ENDPOINT_NAME (was $STATUS)"
-            aws sagemaker update-endpoint \
-              --endpoint-name "$ENDPOINT_NAME" \
-              --endpoint-config-name "$CONFIG_NAME"
-          fi
-
-      # Endpoint cold start includes the ~14GB HF download — allow 60 min.
-      - name: Wait for endpoint to be InService
-        timeout-minutes: 60
-        run: |
-          set -euo pipefail
-          ENDPOINT_NAME="${PROJECT_NAME}-endpoint"
-
-          for i in $(seq 1 60); do
-            STATUS=$(aws sagemaker describe-endpoint \
-              --endpoint-name "$ENDPOINT_NAME" \
-              --query "EndpointStatus" --output text)
-            echo "  [${i}m] $STATUS"
-
-            if [ "$STATUS" = "InService" ]; then
-              echo "Endpoint is live."
-              exit 0
-            elif [ "$STATUS" = "Failed" ]; then
-              REASON=$(aws sagemaker describe-endpoint \
-                --endpoint-name "$ENDPOINT_NAME" \
-                --query "FailureReason" --output text)
-              echo "::error::Endpoint failed — $REASON"
-              exit 1
+            if [ "$(ep EndpointStatus)" = "NOT_FOUND" ]; then
+              echo "Creating $ENDPOINT_NAME on $INSTANCE"
+              aws sagemaker create-endpoint --endpoint-name "$ENDPOINT_NAME" \
+                --endpoint-config-name "$CONFIG_NAME"
+            else
+              echo "Updating $ENDPOINT_NAME to $INSTANCE"
+              aws sagemaker update-endpoint --endpoint-name "$ENDPOINT_NAME" \
+                --endpoint-config-name "$CONFIG_NAME"
             fi
-            sleep 60
+
+            for i in $(seq 1 60); do
+              sleep 60
+              STATUS=$(ep EndpointStatus)
+              echo "  [$INSTANCE ${i}m] $STATUS"
+              case "$STATUS" in Creating|Updating|SystemUpdating|RollingBack) ;; *) break ;; esac
+            done
+
+            # After a failed update the endpoint rolls back to InService on the
+            # OLD config, so InService alone does not mean this attempt worked.
+            if [ "$STATUS" = "InService" ] && [ "$(ep EndpointConfigName)" = "$CONFIG_NAME" ]; then
+              echo "Endpoint is live on $INSTANCE."
+              echo "instance=$INSTANCE" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            REASON=$(ep FailureReason)
+            case "$REASON" in
+              *InsufficientInstanceCapacity*|*"compute capacity"*)
+                echo "::warning::No capacity for $INSTANCE — trying the next type." ;;
+              *)
+                echo "::error::Endpoint on $INSTANCE ended $STATUS — $REASON"
+                exit 1 ;;
+            esac
+            if [ "$(ep EndpointStatus)" = "Failed" ]; then delete_endpoint; fi
           done
 
-          echo "::error::Timed out waiting for $ENDPOINT_NAME"
+          echo "::error::No capacity for any of: $ENDPOINT_INSTANCES. Retry later."
           exit 1
 
       - name: Smoke test endpoint
@@ -604,7 +621,7 @@ jobs:
           {
             echo "### v6 endpoint live"
             echo ""
-            echo "\`$ENDPOINT_NAME\` on \`${{ env.ENDPOINT_INSTANCE }}\`"
+            echo "\`$ENDPOINT_NAME\` on \`${{ steps.endpoint.outputs.instance }}\`"
             echo ""
             echo '```json'
             cat /tmp/smoke.json
