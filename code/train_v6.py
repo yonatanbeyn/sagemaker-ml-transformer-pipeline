@@ -216,15 +216,12 @@ model, tokenizer = FastLanguageModel.from_pretrained(
     load_in_4bit=True,     # NF4 quantization — mandatory for 7B on 24GB VRAM
 )
 
-# Manually inject ChatML special tokens into the base tokenizer.
-# The Instruct variant has these configured already; the BASE model does not.
-# Without this, apply_chat_template() fails and the model has no concept of
-# <|im_start|>/<|im_end|> turn boundaries.
-special_tokens = {"additional_special_tokens": ["<|im_start|>", "<|im_end|>"]}
-tokenizer.add_special_tokens(special_tokens)
-model.resize_token_embeddings(len(tokenizer))
-
 # Set the ChatML template so apply_chat_template() produces the correct format:
+# <|im_start|> and <|im_end|> are already native tokens in Qwen2.5-7B base
+# (IDs 151644/151645). No add_special_tokens or resize_token_embeddings needed —
+# calling resize would shrink the padded vocab (152064) to len(tokenizer) (151665),
+# causing a size mismatch when the LoRA adapter is loaded at inference time against
+# a freshly downloaded base model.
 # <|im_start|>system\n...<|im_end|>\n<|im_start|>user\n...<|im_end|>\n...
 tokenizer.chat_template = (
     "{% for message in messages %}"
