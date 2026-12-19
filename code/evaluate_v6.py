@@ -67,7 +67,13 @@ pip_install("--upgrade", "torch", "torchvision", "torchaudio",
 with open(os.path.join(WORK, "code", "requirements.txt")) as f:
     serving_reqs = [l.strip() for l in f if l.strip() and not l.startswith("#")]
 pip_install(*serving_reqs, "accelerate", "datasets")
+# Latest datasets pulls a pyarrow that needs NumPy 2, but the container ships
+# NumPy 1.26 (and a pandas built against it). Upgrade the stack together,
+# as train_v6.py does.
+pip_install("--upgrade", "numpy>=2.0", "pandas>=2.2.2", "pyarrow")
 print(f"  pinned from artifact: {serving_reqs}")
+import numpy as _np, pyarrow as _pa, pandas as _pd  # noqa: E401,E402
+print(f"  numpy {_np.__version__} / pyarrow {_pa.__version__} / pandas {_pd.__version__}")
 
 import contextlib  # noqa: E402
 
