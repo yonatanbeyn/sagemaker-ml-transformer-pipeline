@@ -77,14 +77,44 @@ for so in glob.glob(os.path.join(os.path.dirname(os.__file__), "site-packages",
     subprocess.run(["rm", "-rf", so])
 with open(os.path.join(WORK, "code", "requirements.txt")) as f:
     serving_reqs = [l.strip() for l in f if l.strip() and not l.startswith("#")]
-pip_install(*serving_reqs, "accelerate", "datasets")
-# Latest datasets pulls a pyarrow that needs NumPy 2, but the container ships
-# NumPy 1.26 (and a pandas built against it). Upgrade the stack together,
-# as train_v6.py does.
-pip_install("--upgrade", "numpy>=2.0", "pandas>=2.2.2", "pyarrow")
+# One resolve, everything --upgrade: the DLC pre-installs old accelerate,
+# datasets, numpy (1.26), pandas and pyarrow, and a plain install keeps those,
+# which then clash with the new transformers/peft (e.g. accelerate missing
+# clear_device_cache, pyarrow needing NumPy 2). transformers/peft stay at the
+# exact versions pinned in the artifact.
+pip_install("--upgrade", *serving_reqs, "accelerate", "datasets",
+            "huggingface_hub", "safetensors", "numpy>=2.0", "pandas>=2.2.2", "pyarrow")
 print(f"  pinned from artifact: {serving_reqs}")
-import numpy as _np, pyarrow as _pa, pandas as _pd  # noqa: E401,E402
-print(f"  numpy {_np.__version__} / pyarrow {_pa.__version__} / pandas {_pd.__version__}")
+
+# Preflight: import every library in a clean subprocess and report ALL failures
+# at once, so a broken environment costs one short run, not one run per error.
+PREFLIGHT = r"""
+import importlib, sys
+mods = ["numpy", "pandas", "pyarrow", "torch", "accelerate", "bitsandbytes",
+        "datasets", "safetensors", "huggingface_hub", "transformers", "peft",
+        "transformers.models.qwen2.modeling_qwen2", "peft.tuners.lora"]
+bad = []
+for m in mods:
+    try:
+        mod = importlib.import_module(m)
+        print(f"  ok   {m} {getattr(mod, '__version__', '')}")
+    except Exception as e:
+        bad.append(m); print(f"  FAIL {m}: {type(e).__name__}: {e}")
+import torch
+print(f"  cuda available: {torch.cuda.is_available()}, torch cuda {torch.version.cuda}")
+if not torch.cuda.is_available():
+    bad.append("cuda")
+sys.exit(1 if bad else 0)
+"""
+r = subprocess.run([sys.executable, "-c", PREFLIGHT], capture_output=True, text=True)
+print(r.stdout)
+if r.returncode != 0:
+    print(r.stderr[-3000:])
+    os.system(f"{sys.executable} -m pip list 2>/dev/null | grep -iE "
+              "'torch|numpy|pandas|arrow|accelerate|bitsandbytes|datasets|transformers|peft|hub|engine|flash'")
+    fails = [l.strip() for l in r.stdout.splitlines() if "FAIL" in l]
+    # sys.exit text becomes the job's FailureReason, which the workflow prints.
+    sys.exit("Preflight import check failed: " + " | ".join(fails or [r.stderr[-500:]]))
 
 import contextlib  # noqa: E402
 
