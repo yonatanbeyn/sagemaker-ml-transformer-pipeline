@@ -1,0 +1,194 @@
+name: Evaluate v6 (base vs fine-tuned on GSM8K test)
+
+# Manual only: scores a trained v6 model against base Qwen2.5-7B on the GSM8K
+# test split (never used in training). Runs as a SageMaker training job on one
+# GPU; the endpoint is not involved.
+on:
+  workflow_dispatch:
+    inputs:
+      model_s3_uri:
+        description: "model.tar.gz to evaluate (empty = latest registered v6 model)"
+        required: false
+        default: ""
+      limit:
+        description: "GSM8K test problems to use (0 = all 1,319; e.g. 100 for a quick check)"
+        required: false
+        default: "0"
+      instance:
+        description: "GPU instance for the eval job"
+        required: false
+        default: "ml.g5.2xlarge"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: evaluate-v6
+  cancel-in-progress: false
+
+env:
+  AWS_REGION:     us-east-1
+  PROJECT_NAME:   tiny-transformer-v6
+  STACK_NAME:     tiny-transformer-stack
+  S3_PREFIX:      v6
+  TRAINING_IMAGE: 763104351884.dkr.ecr.us-east-1.amazonaws.com/pytorch-training:2.3.0-gpu-py311-cu121-ubuntu20.04-sagemaker
+
+jobs:
+  evaluate:
+    name: GSM8K eval job
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:     ${{ env.AWS_REGION }}
+          role-duration-seconds: 21600
+
+      - name: Resolve bucket, role and model
+        id: setup
+        run: |
+          set -euo pipefail
+          out() { aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+                    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          BUCKET=$(out BucketName)
+          ROLE_ARN=$(out SageMakerRoleArn)
+
+          MODEL_URI="${{ github.event.inputs.model_s3_uri }}"
+          if [ -z "$MODEL_URI" ]; then
+            ARN=$(aws sagemaker list-model-packages \
+              --model-package-group-name "${PROJECT_NAME}-models" \
+              --sort-by CreationTime --sort-order Descending --max-results 1 \
+              --query 'ModelPackageSummaryList[0].ModelPackageArn' --output text)
+            MODEL_URI=$(aws sagemaker describe-model-package --model-package-name "$ARN" \
+              --query 'InferenceSpecification.Containers[0].ModelDataUrl' --output text)
+            echo "Latest registered model: $ARN"
+          fi
+          echo "Evaluating: $MODEL_URI"
+          {
+            echo "bucket=$BUCKET"
+            echo "role_arn=$ROLE_ARN"
+            echo "model_uri=$MODEL_URI"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Package and upload eval code
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/evalsrc && mkdir -p /tmp/evalsrc
+          cp code/evaluate_v6.py /tmp/evalsrc/
+          tar czf /tmp/evalsrc.tar.gz -C /tmp/evalsrc .
+          aws s3 cp /tmp/evalsrc.tar.gz \
+            "s3://${{ steps.setup.outputs.bucket }}/${S3_PREFIX}/eval-code/sourcedir.tar.gz"
+
+      - name: Start SageMaker eval job
+        id: job
+        run: |
+          set -euo pipefail
+          JOB_NAME="${PROJECT_NAME}-eval-$(date +%Y%m%d-%H%M%S)"
+          BUCKET="${{ steps.setup.outputs.bucket }}"
+          cat > /tmp/job.json <<JSON
+          {
+            "TrainingJobName": "${JOB_NAME}",
+            "RoleArn": "${{ steps.setup.outputs.role_arn }}",
+            "AlgorithmSpecification": {
+              "TrainingImage": "${TRAINING_IMAGE}",
+              "TrainingInputMode": "File"
+            },
+            "InputDataConfig": [{
+              "ChannelName": "model",
+              "DataSource": {"S3DataSource": {
+                "S3DataType": "S3Prefix",
+                "S3Uri": "${{ steps.setup.outputs.model_uri }}",
+                "S3DataDistributionType": "FullyReplicated"
+              }}
+            }],
+            "OutputDataConfig": {"S3OutputPath": "s3://${BUCKET}/${S3_PREFIX}/evals/"},
+            "ResourceConfig": {
+              "InstanceType": "${{ github.event.inputs.instance || 'ml.g5.2xlarge' }}",
+              "InstanceCount": 1,
+              "VolumeSizeInGB": 100
+            },
+            "StoppingCondition": {"MaxRuntimeInSeconds": 18000},
+            "Environment": {"HF_HUB_ENABLE_HF_TRANSFER": "1"},
+            "HyperParameters": {
+              "limit": "${{ github.event.inputs.limit || '0' }}",
+              "sagemaker_program": "evaluate_v6.py",
+              "sagemaker_submit_directory": "s3://${BUCKET}/${S3_PREFIX}/eval-code/sourcedir.tar.gz"
+            },
+            "Tags": [
+              {"Key": "Project", "Value": "${PROJECT_NAME}"},
+              {"Key": "Purpose", "Value": "evaluation"},
+              {"Key": "Commit",  "Value": "${{ github.sha }}"}
+            ]
+          }
+          JSON
+          python3 -c "import json;json.load(open('/tmp/job.json'))"
+          aws sagemaker create-training-job --cli-input-json file:///tmp/job.json
+          echo "job_name=$JOB_NAME" >> "$GITHUB_OUTPUT"
+          echo "Started eval job: $JOB_NAME"
+
+      - name: Wait for eval to complete
+        timeout-minutes: 300
+        run: |
+          set -euo pipefail
+          JOB_NAME="${{ steps.job.outputs.job_name }}"
+          for i in $(seq 1 300); do
+            read -r STATUS SECONDARY < <(aws sagemaker describe-training-job \
+              --training-job-name "$JOB_NAME" \
+              --query "[TrainingJobStatus, SecondaryStatus]" --output text)
+            echo "  [${i}m] $STATUS / $SECONDARY"
+            case "$STATUS" in
+              Completed) exit 0 ;;
+              Failed|Stopped)
+                echo "::error::Eval $STATUS — $(aws sagemaker describe-training-job \
+                  --training-job-name "$JOB_NAME" --query FailureReason --output text)"
+                exit 1 ;;
+            esac
+            sleep 60
+          done
+          echo "::error::Timed out waiting for $JOB_NAME"; exit 1
+
+      # Cancelling the run does not stop the SageMaker job by itself.
+      - name: Stop SageMaker eval job if run was cancelled
+        if: cancelled() && steps.job.outputs.job_name != ''
+        run: |
+          aws sagemaker stop-training-job \
+            --training-job-name "${{ steps.job.outputs.job_name }}" || true
+
+      - name: Report results
+        run: |
+          set -euo pipefail
+          JOB_NAME="${{ steps.job.outputs.job_name }}"
+          ARTIFACT=$(aws sagemaker describe-training-job --training-job-name "$JOB_NAME" \
+            --query "ModelArtifacts.S3ModelArtifacts" --output text)
+          mkdir -p eval-results
+          aws s3 cp "$ARTIFACT" /tmp/eval.tar.gz
+          tar xzf /tmp/eval.tar.gz -C eval-results
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          r = json.load(open("eval-results/eval.json"))
+          print(f"### v6 GSM8K eval — {r['n']} test problems, greedy decoding\n")
+          print("| condition | accuracy | ±95% | stopped on its own | no answer | avg tokens |")
+          print("|---|---|---|---|---|---|")
+          for name, c in r["conditions"].items():
+              print(f"| {name} | **{c['accuracy']:.1%}** | {c['ci95']:.1%} | {c['stop_rate']:.0%} "
+                    f"| {c['no_answer_rate']:.1%} | {c['avg_output_tokens']} |")
+          print("\n| comparison (same questions) | only fine-tuned right | only other right | p-value |")
+          print("|---|---|---|---|")
+          for name, c in r["comparisons"].items():
+              print(f"| {name} | {c['finetuned_only_correct']} | {c['other_only_correct']} | {c['p_value']} |")
+          print("\np < 0.05 = the difference is unlikely to be chance. "
+                "`base_fewshot` is the fair baseline.")
+          PY
+
+      - name: Upload eval results
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-${{ steps.job.outputs.job_name }}
+          path: eval-results/
