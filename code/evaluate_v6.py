@@ -64,6 +64,17 @@ adapter_path = os.path.join(WORK, "lora_adapter")
 print("[2/5] Installing evaluation dependencies ...")
 pip_install("--upgrade", "torch", "torchvision", "torchaudio",
             "--extra-index-url", "https://download.pytorch.org/whl/cu121")
+# The DLC ships transformer-engine and flash-attn compiled against its original
+# torch 2.3. After the torch upgrade they fail to load (undefined c10 symbols),
+# and accelerate/transformers import them when present. Not used here; remove.
+subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "--quiet",
+                "transformer-engine", "transformer_engine", "transformer-engine-cu12",
+                "transformer-engine-torch", "flash-attn", "flash_attn"],
+               capture_output=True, text=True)
+for so in glob.glob(os.path.join(os.path.dirname(os.__file__), "site-packages",
+                                 "transformer_engine*")):
+    print(f"  removing leftover {so}")
+    subprocess.run(["rm", "-rf", so])
 with open(os.path.join(WORK, "code", "requirements.txt")) as f:
     serving_reqs = [l.strip() for l in f if l.strip() and not l.startswith("#")]
 pip_install(*serving_reqs, "accelerate", "datasets")
